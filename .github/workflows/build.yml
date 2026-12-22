@@ -1,0 +1,123 @@
+name: Build & Release Debug APK
+
+on:
+  push:
+    branches: ['**']
+
+permissions:
+  contents: write
+
+# Queue concurrent pushes sequentially so daily incremental build numbers never collide.
+concurrency:
+  group: build-and-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Atomik Debug APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Accept Android SDK licenses
+        run: |
+          if [ -x "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          fi
+
+      - name: Restore debug keystore
+        run: |
+          if [ -f debug.keystore.base64 ]; then
+            base64 -d debug.keystore.base64 > debug.keystore
+          elif [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Compute daily build number & release notes
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BEFORE_SHA: ${{ github.event.before }}
+          CURRENT_SHA: ${{ github.sha }}
+        run: |
+          DATE="$(date -u +%Y%m%d)"
+          MAX_NUM=0
+
+          for tag in $(git tag -l "${DATE}.*"); do
+            num="${tag#${DATE}.}"
+            if [[ "$num" =~ ^[0-9]+$ ]] && (( num > MAX_NUM )); then
+              MAX_NUM="$num"
+            fi
+          done
+
+          NEXT_NUM=$((MAX_NUM + 1))
+          BUILD_ID="${DATE}.${NEXT_NUM}"
+
+          echo "build_id=${BUILD_ID}" >> "$GITHUB_OUTPUT"
+          echo "apk_name=atomik-${BUILD_ID}.apk" >> "$GITHUB_OUTPUT"
+          echo "release_name=Atomik (build ${BUILD_ID})" >> "$GITHUB_OUTPUT"
+
+          ZERO_SHA="0000000000000000000000000000000000000000"
+          CHANGES=""
+
+          if [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "$ZERO_SHA" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            CHANGES="$(git log --no-merges --pretty=format:"- %s (%h)" "${BEFORE_SHA}..${CURRENT_SHA}")"
+            if [ -z "$CHANGES" ]; then
+              CHANGES="$(git log --pretty=format:"- %s (%h)" "${BEFORE_SHA}..${CURRENT_SHA}")"
+            fi
+          else
+            PREV_TAG="$(git describe --tags --abbrev=0 "${CURRENT_SHA}^" 2>/dev/null || true)"
+            if [ -n "$PREV_TAG" ]; then
+              CHANGES="$(git log --no-merges --pretty=format:"- %s (%h)" "${PREV_TAG}..${CURRENT_SHA}")"
+            fi
+          fi
+
+          if [ -z "$CHANGES" ]; then
+            CHANGES="$(git log -1 --pretty=format:"- %s (%h)" "${CURRENT_SHA}")"
+          fi
+
+          {
+            echo "### Changes"
+            echo ""
+            echo "$CHANGES"
+          } > release_notes.md
+
+      - name: Build Debug APK
+        run: |
+          chmod +x ./gradlew
+          ./gradlew assembleDebug
+
+      - name: Package renamed APK
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/${{ steps.meta.outputs.apk_name }}"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ steps.meta.outputs.build_id }}" \
+            "dist/${{ steps.meta.outputs.apk_name }}" \
+            --target "${{ github.sha }}" \
+            --title "${{ steps.meta.outputs.release_name }}" \
+            --notes-file release_notes.md

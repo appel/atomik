@@ -1,0 +1,6 @@
+{
+  "name": "Atomik",
+  "description": "A minimal, high-precision digital atomic clock synchronized with NTP servers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
